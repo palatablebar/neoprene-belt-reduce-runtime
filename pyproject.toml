@@ -1,0 +1,18 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neoprene-belt-reduce"
+version = "0.1.0"
+description = "Chloroprene timing belt calendering peel-strength micro-batch shard reduction and versioned state alignment engine."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+neoprene-belt-reduce = "neoprene_belt_reduce.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

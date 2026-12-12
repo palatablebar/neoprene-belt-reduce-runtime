@@ -1,0 +1,27 @@
+{
+  "fixed_point_scale": 1000000000000,
+  "channel_names": [
+    "cord_tension_n",
+    "compound_mooney",
+    "nip_gap_mm",
+    "roll_temp_c",
+    "peel_force_n_mm"
+  ],
+  "feature_channels": [
+    "cord_tension_n",
+    "compound_mooney",
+    "nip_gap_mm",
+    "roll_temp_c"
+  ],
+  "min_channel_std": 1e-9,
+  "learning_rate": 0.05,
+  "l2_penalty": 0.001,
+  "diag_beta": 0.9,
+  "diag_eps": 1e-8,
+  "grad_clip_abs": 2.5,
+  "quarantine_z_limit": 3.5,
+  "drift_alert_threshold": 0.65,
+  "default_recipe_tag": "CR-TOOTH-STD-V1",
+  "http_host": "127.0.0.1",
+  "http_port": 8000
+}
