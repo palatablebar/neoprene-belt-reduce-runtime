@@ -30,6 +30,9 @@ PYTHONPATH=src python3 -m neoprene_belt_reduce bench --items 400 --batches 20 --
 # Six-mode parity audit, late shard retraction, rollback pending purge, and roller quarantine
 PYTHONPATH=src python3 -m neoprene_belt_reduce fault-replay --seed 42
 
+# Bounded V1-vs-V2 calibration trial gate with the ramp/hold rollout verdict
+PYTHONPATH=src python3 -m neoprene_belt_reduce trial-gate --seed 42
+
 # Launch local HTTP API server
 PYTHONPATH=src python3 -m neoprene_belt_reduce serve --host 127.0.0.1 --port 8000
 ```
@@ -49,8 +52,17 @@ The codebase is partitioned into seven isolated subpackages wired in an acyclic 
 | `delam_drift_fence` | Cross-batch delamination drift tracker, max-shifted overflow/underflow-safe roller reliability weighting, robust outlier-roller quarantine, and recipe-version fencing. |
 | `belt_snapshot_db` | SQLite WAL snapshot database (`calender_versions`, `roll_audit_log`, `revoked_shards`) using `BEGIN IMMEDIATE` optimistic generation fencing, idempotent submission replay, late revocation, and atomic version rollback. |
 | `calender_replay_kit` | Six-mode parity audit engine, fault-injection replay suite, and `tracemalloc` bounded-memory streaming benchmark runner. |
+| `trial_gate` | Bounded V1-vs-V2 calibration trial engine that re-exercises the cutover invariants and emits an evidence-based ramp (`放量新版`) or hold (`回落旧版`) verdict with per-gate evidence and resource-budget telemetry. |
 
 Top-level orchestration lives in `pipeline.py`, `http_api.py`, and `cli.py`. See [docs/DESIGN.md](docs/DESIGN.md) and [docs/SPEC.md](docs/SPEC.md) for detailed state contracts and operational invariants.
+
+## Calibration Cutover Invariants
+
+When a new calibration (e.g. `recipe_version=2`) is trialed while older belt lots are still in transit, the pipeline enforces three field-facing guarantees:
+
+1. **Open-reel version binding.** Each `belt_lot` is bound to the calibration version active when it was first opened (persisted in every snapshot as `lot_versions`). An out-of-order, late re-test of an in-transit lot is evaluated under that bound version via an isolated read-only `legacy_evaluation` (status `legacy_evaluation`, ledger version not advanced), never silently scored on the new calibration. A reading whose `recipe_version` contradicts the lot binding is reported under `lot_version_conflicts`.
+2. **Out-of-range nip-gap exclusion.** Readings whose `nip_gap_mm` falls outside `nip_gap_min_mm` / `nip_gap_max_mm` (config defaults `0.5`–`3.0` mm) are rejected with reason `nip_gap_out_of_range` and contribute zero weight to moments, digests, gradients, drift, or peel strength — on both the active and legacy paths.
+3. **Rollback reproducibility.** The reducer's exact `10^12` integer sufficient statistics are persisted in each snapshot, so rolling back restores the committed digest, peel strength, and weights bit-for-bit; the same inputs replayed from a clean start reproduce the old-version result, and uncommitted pending gradients are purged.
 
 ## HTTP API Endpoints
 

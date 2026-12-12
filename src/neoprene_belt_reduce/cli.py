@@ -14,6 +14,7 @@ from neoprene_belt_reduce.calender_replay_kit import (
 )
 from neoprene_belt_reduce.http_api import CalenderHttpRouter, create_http_server
 from neoprene_belt_reduce.pipeline import CalenderPipeline
+from neoprene_belt_reduce.trial_gate import CalibrationTrialGate
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -35,6 +36,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_fault = sub.add_parser("fault-replay", help="Verify six-mode parity, rollback purge, and quarantine")
     p_fault.add_argument("--seed", type=int, default=42, help="Deterministic dataset seed")
+
+    p_trial = sub.add_parser(
+        "trial-gate",
+        help="Bounded V1-vs-V2 calibration trial returning a ramp/hold verdict with evidence",
+    )
+    p_trial.add_argument("--seed", type=int, default=42, help="Deterministic dataset seed")
+    p_trial.add_argument("--incumbent", type=int, default=1, help="Incumbent calibration version")
+    p_trial.add_argument("--candidate", type=int, default=2, help="Candidate calibration version")
 
     p_serve = sub.add_parser("serve", help="Run the stdlib ThreadingHTTPServer API")
     p_serve.add_argument("--host", type=str, default="0.0.0.0", help="Bind host address")
@@ -115,6 +124,16 @@ def run_fault_replay(seed: int = 42) -> dict[str, object]:
     return payload
 
 
+def run_trial_gate(seed: int = 42, incumbent: int = 1, candidate: int = 2) -> dict[str, object]:
+    """Run the bounded calibration trial and return the ramp/hold verdict with evidence."""
+    gate = CalibrationTrialGate(
+        incumbent_version=incumbent, candidate_version=candidate, seed=seed
+    )
+    payload = gate.run().to_dict()
+    payload["command"] = "trial-gate"
+    return payload
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning POSIX exit code."""
     parser = _build_parser()
@@ -134,6 +153,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         output = run_fault_replay(seed=args.seed)
         print(json.dumps(output, indent=2, sort_keys=True))
         return 0 if bool(output["all_passed"]) else 1
+
+    if args.command == "trial-gate":
+        output = run_trial_gate(
+            seed=args.seed, incumbent=args.incumbent, candidate=args.candidate
+        )
+        print(json.dumps(output, indent=2, sort_keys=True))
+        return 0
 
     if args.command == "serve":
         pipeline = CalenderPipeline(db_path=args.db)

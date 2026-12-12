@@ -14,6 +14,8 @@
     "roll_temp_c"
   ],
   "min_channel_std": 1e-9,
+  "nip_gap_min_mm": 0.5,
+  "nip_gap_max_mm": 3.0,
   "learning_rate": 0.05,
   "l2_penalty": 0.001,
   "diag_beta": 0.9,

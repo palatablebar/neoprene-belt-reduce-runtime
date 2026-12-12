@@ -92,6 +92,10 @@ class CalenderRollSliceService:
             return "non_finite_weight"
         if float(reading.roller_weight) < policy.min_roller_weight:
             return "non_positive_weight"
+        if policy.nip_gap_min_mm is not None and reading.nip_gap_mm < policy.nip_gap_min_mm:
+            return "nip_gap_out_of_range"
+        if policy.nip_gap_max_mm is not None and reading.nip_gap_mm > policy.nip_gap_max_mm:
+            return "nip_gap_out_of_range"
         for channel in CHANNEL_NAMES:
             val = getattr(reading, channel)
             if not _is_finite_real(val):

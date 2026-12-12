@@ -61,6 +61,10 @@ class PeelForceNormService:
     def recipe_version(self) -> int:
         return self._recipe_version
 
+    @property
+    def min_std(self) -> float:
+        return self._min_std
+
     def compute_channel_moment(
         self, channel: str, values: Sequence[float], recipe_version: int | None = None
     ) -> ChannelMomentState:

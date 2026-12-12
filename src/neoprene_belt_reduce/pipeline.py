@@ -33,6 +33,8 @@ from neoprene_belt_reduce.tooth_shard_reduce import ToothShardReduceService
 
 DEFAULT_CONFIG: dict[str, object] = {
     "min_channel_std": 1e-9,
+    "nip_gap_min_mm": 0.5,
+    "nip_gap_max_mm": 3.0,
     "learning_rate": 0.05,
     "l2_penalty": 0.001,
     "diag_beta": 0.9,
@@ -92,7 +94,16 @@ class CalenderPipeline:
             recipe_version=recipe_version,
         )
         self._db = BeltSnapshotDbService(db_path=db_path)
+        # Retained raw slices support exact in-memory shard retraction; they are NOT
+        # part of the durable snapshot because the reducer's exact 10^12 integer
+        # sufficient statistics already reconstruct the committed digest on rollback.
         self._shard_slices: dict[str, tuple[CanonicalSlice, ...]] = {}
+        # Belt lot -> calibration version bound when the lot was first opened.
+        # Persisted in every snapshot so out-of-order late re-tests are evaluated
+        # against the version active at open-reel time, never the current one.
+        self._lot_versions: dict[str, int] = {}
+        self._nip_gap_min = float(cfg["nip_gap_min_mm"])
+        self._nip_gap_max = float(cfg["nip_gap_max_mm"])
         genesis = self._db.ensure_genesis(self._capture_state(), recipe_tag=self._recipe_tag)
         self._restore_from_state_json(genesis.state_json)
 
@@ -102,14 +113,75 @@ class CalenderPipeline:
             "reducer": self._reducer.export_state(),
             "optimizer": self._grad.export_snapshot().to_dict(),
             "drift": self._drift.export_snapshot().to_dict(),
+            "lot_versions": dict(sorted(self._lot_versions.items())),
         }
 
     def _restore_from_state_json(self, state_json: str) -> None:
         state = json.loads(state_json)
         self._norm.restore_snapshot(NormSnapshot.from_dict(state["norm"]))
+        # The reducer's exact 10^12 integer sufficient statistics are persisted in the
+        # snapshot, so restoring them reconstructs the committed digest bit-for-bit
+        # without any re-reduction: identical inputs always reproduce the old result.
         self._reducer.restore_state(state["reducer"])
         self._grad.restore_snapshot(OptimizerSnapshot.from_dict(state["optimizer"]))
         self._drift.restore_snapshot(DriftSnapshot.from_dict(state["drift"]))
+        self._lot_versions = {
+            str(lot): int(ver) for lot, ver in sorted(dict(state.get("lot_versions", {})).items())
+        }
+
+    def _evaluate_legacy_readings(
+        self,
+        readings: Sequence[CalenderReading],
+        cutoff_ts_ms: int | None,
+        legacy_version: int,
+    ) -> dict[str, object]:
+        """Evaluate out-of-order late readings under their open-reel calibration.
+
+        The active pipeline state is never mutated: a throwaway normalizer, reducer,
+        and drift fence reproduce the historical version's evaluation in isolation so
+        an in-transit old lot's late re-test can never be scored on the new calibration.
+        """
+        policy = SliceFilterPolicy(
+            cutoff_ts_ms=cutoff_ts_ms,
+            num_shards=4,
+            allowed_recipe_version=legacy_version,
+            nip_gap_min_mm=self._nip_gap_min,
+            nip_gap_max_mm=self._nip_gap_max,
+        )
+        sliced = self._slicer.ingest_batch(readings, policy=policy)
+        if not sliced.accepted:
+            return {
+                "recipe_version": legacy_version,
+                "accepted_count": 0,
+                "rejected_count": len(sliced.rejected),
+                "mask_counts": dict(sliced.mask_counts),
+                "digest_hash": None,
+                "weighted_mean_peel": 0.0,
+                "drift_score": 0.0,
+                "alert_triggered": False,
+            }
+        norm = PeelForceNormService(recipe_version=legacy_version, min_std=self._norm.min_std)
+        snapshot = norm.fit_slices(sliced.accepted)
+        reducer = ToothShardReduceService(recipe_version=legacy_version)
+        digest = reducer.reduce_slices(
+            norm.transform_slices(sliced.accepted, snapshot=snapshot),
+            shard_id="legacy-evaluation",
+            recipe_version=legacy_version,
+        )
+        reducer.register_shard(digest)
+        verdict = DelamDriftFenceService(recipe_version=legacy_version).evaluate_digest(digest)
+        summary = reducer.summarize_digest(digest)
+        return {
+            "recipe_version": legacy_version,
+            "accepted_count": len(sliced.accepted),
+            "rejected_count": len(sliced.rejected),
+            "mask_counts": dict(sliced.mask_counts),
+            "digest_hash": summary.content_hash,
+            "weighted_mean_peel": summary.weighted_mean_peel,
+            "drift_score": verdict.drift_score,
+            "alert_triggered": verdict.alert_triggered,
+            "quarantined_rollers": list(verdict.quarantined_rollers),
+        }
 
     def submit_batch(
         self,
@@ -146,21 +218,84 @@ class CalenderPipeline:
                 raise ConcurrencyConflictError(
                     f"Expected generation {expected_generation}, found {active_snap.generation}"
                 )
+
+            active_version = self._norm.recipe_version
+
+            # Resolve the calibration version each lot was bound to at open-reel time.
+            # New lots are tentatively bound to their stamped version; the registry is
+            # only mutated inside the transactional section so a failure rolls it back.
+            lot_conflicts: list[dict[str, object]] = []
+            resolved_versions: dict[str, int] = dict(self._lot_versions)
+            pending_bindings: dict[str, int] = {}
+            for reading in parsed:
+                bound = resolved_versions.get(reading.belt_lot)
+                if bound is None:
+                    bound = reading.recipe_version
+                    resolved_versions[reading.belt_lot] = bound
+                    pending_bindings[reading.belt_lot] = bound
+                elif reading.recipe_version != bound:
+                    lot_conflicts.append(
+                        {
+                            "canonical_key": list(reading.canonical_key()),
+                            "roller_id": reading.roller_id,
+                            "reason": "lot_version_conflict",
+                            "bound_version": bound,
+                            "submitted_version": reading.recipe_version,
+                        }
+                    )
+
+            legacy_by_version: dict[int, list[CalenderReading]] = {}
+            active_readings: list[CalenderReading] = []
+            for reading in parsed:
+                bound = resolved_versions[reading.belt_lot]
+                if bound == active_version:
+                    active_readings.append(reading)
+                else:
+                    legacy_by_version.setdefault(bound, []).append(reading)
+
+            legacy_evaluations = [
+                self._evaluate_legacy_readings(tuple(batch), cutoff_ts_ms, legacy_ver)
+                for legacy_ver, batch in sorted(legacy_by_version.items())
+            ]
+
+            if not active_readings:
+                # Entire submission belongs to in-transit legacy lots: evaluate on the
+                # historical calibration without advancing the active ledger version.
+                return {
+                    "status": "legacy_evaluation",
+                    "submission_key": submission_key,
+                    "version_id": active_snap.version_id,
+                    "generation": active_snap.generation,
+                    "accepted_count": sum(item["accepted_count"] for item in legacy_evaluations),
+                    "rejected_count": sum(item["rejected_count"] for item in legacy_evaluations),
+                    "lot_version_conflicts": lot_conflicts,
+                    "legacy_evaluations": legacy_evaluations,
+                    "digest_hash": self._reducer.active_digest.content_hash(),
+                    "weights": list(self._grad.export_snapshot().weights),
+                    "bias": self._grad.export_snapshot().bias,
+                }
+
             backup_json = json.dumps(self._capture_state(), sort_keys=True)
             try:
+                # Commit new lot->version bindings inside the transactional boundary.
+                self._lot_versions.update(pending_bindings)
                 policy = SliceFilterPolicy(
-                    cutoff_ts_ms=cutoff_ts_ms, num_shards=4, allowed_recipe_version=self._norm.recipe_version
+                    cutoff_ts_ms=cutoff_ts_ms,
+                    num_shards=4,
+                    allowed_recipe_version=active_version,
+                    nip_gap_min_mm=self._nip_gap_min,
+                    nip_gap_max_mm=self._nip_gap_max,
                 )
-                sliced = self._slicer.ingest_batch(parsed, policy=policy)
+                sliced = self._slicer.ingest_batch(tuple(active_readings), policy=policy)
                 snap = self._norm.fit_slices(sliced.accepted)
                 resolved_shard = shard_id or f"sub-{submission_key}"
                 digest = self._reducer.reduce_slices(
                     self._norm.transform_slices(sliced.accepted, snapshot=snap),
                     shard_id=resolved_shard,
-                    recipe_version=self._norm.recipe_version,
+                    recipe_version=active_version,
                 )
-                self._reducer.register_shard(digest)
                 self._shard_slices[resolved_shard] = sliced.accepted
+                self._reducer.register_shard(digest)
                 self._grad.accumulate_digest(digest)
                 step_or_opt = self._grad.commit_step() if commit_optimizer else self._grad.export_snapshot()
                 verdict = self._drift.evaluate_digest(self._reducer.active_digest)
@@ -177,6 +312,8 @@ class CalenderPipeline:
                 "version_id": receipt.version_id, "generation": receipt.generation,
                 "shard_id": receipt.shard_id, "accepted_count": len(sliced.accepted),
                 "rejected_count": len(sliced.rejected), "mask_counts": dict(sliced.mask_counts),
+                "lot_version_conflicts": lot_conflicts,
+                "legacy_evaluations": legacy_evaluations,
                 "digest_hash": summary.content_hash, "weighted_mean_peel": summary.weighted_mean_peel,
                 "weights": list(step_or_opt.weights), "bias": step_or_opt.bias,
                 "pending_samples": self._grad.pending_samples, "drift_score": verdict.drift_score,
@@ -208,6 +345,9 @@ class CalenderPipeline:
         """Atomically roll back ledger version and restore all downstream stateful modules."""
         with self._lock:
             receipt = self._db.rollback_to_version(target_version_id, expected_generation=expected_generation)
+            # Restore normalizer moments, exact reducer statistics, optimizer, drift
+            # fence, and lot-version bindings from the target snapshot. The in-memory
+            # raw shard cache is cleared; the durable digest comes from the reducer.
             self._restore_from_state_json(receipt.snapshot.state_json)
             self._shard_slices.clear()
             opt = self._grad.export_snapshot()

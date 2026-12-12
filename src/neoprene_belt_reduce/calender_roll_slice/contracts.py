@@ -78,6 +78,8 @@ class SliceFilterPolicy:
     min_roller_weight: float = 1e-6
     deduplicate_canonical_key: bool = True
     allowed_recipe_version: int | None = None
+    nip_gap_min_mm: float | None = None
+    nip_gap_max_mm: float | None = None
 
 
 @dataclass(frozen=True)

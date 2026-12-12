@@ -43,6 +43,7 @@ Auxiliary metadata fields:
 - `python3 -m neoprene_belt_reduce demo [--items N] [--seed S] [--db PATH]`
 - `python3 -m neoprene_belt_reduce bench [--items N] [--batches B] [--seed S]`
 - `python3 -m neoprene_belt_reduce fault-replay [--seed S]`
+- `python3 -m neoprene_belt_reduce trial-gate [--seed S] [--incumbent V1] [--candidate V2]`
 - `python3 -m neoprene_belt_reduce serve [--host H] [--port P] [--db PATH]`
 
 All non-serving subcommands emit deterministic JSON to `stdout` and return exit code `0` on pass (`1` if `fault-replay` detects any invariant failure).
@@ -53,3 +54,8 @@ All non-serving subcommands emit deterministic JSON to `stdout` and return exit 
 2. Rolling back to a prior version restores normalizer moments, shard reducer digests, optimizer weights, and drift quarantine sets atomically while setting `pending_samples = 0` and advancing `generation`.
 3. Streaming micro-batch benchmark reports positive throughput (`items_per_sec`), finite `p95_latency_ms`, and bounded `peak_memory_kib` under `tracemalloc`.
 4. Phase-2 enhancements (multi-recipe partitioning, pluggable drift scoring, snapshot archival) remain cleanly decoupled behind existing snapshot JSON contracts.
+5. Calibration cutover safety:
+   - A belt lot retains the `recipe_version` bound at open-reel time; late out-of-order re-tests return status `legacy_evaluation` evaluated under that version without advancing the active ledger, and contradictory stamps surface as `lot_version_conflicts`.
+   - Readings outside `nip_gap_min_mm`/`nip_gap_max_mm` are rejected as `nip_gap_out_of_range` on both active and legacy evaluation paths and never enter peel-strength reduction.
+   - After rollback the restored digest, weighted mean peel, and regression weights equal the values committed at the target version, and a clean replay of the identical inputs reproduces the old-version digest bit-for-bit.
+6. The `trial-gate` verdict is `ramp_new_calibration` only when every critical gate passes (nip-gap exclusion, open-reel-version routing, rollback reproducibility, six-mode parity, candidate non-inferiority, critical-batch outlier fencing, resource budget); any critical failure forces `hold_incumbent_calibration` on the incumbent version.

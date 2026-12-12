@@ -51,6 +51,17 @@ Cross-subpackage imports occur strictly along this DAG through public package ex
 ### 3.6 SQLite WAL Optimistic Concurrency and Rollback
 `belt_snapshot_db` persists `calender_versions`, `roll_audit_log`, and `revoked_shards` in WAL mode (`PRAGMA journal_mode=WAL`) using `BEGIN IMMEDIATE` transactions. Every commit and rollback monotonically advances `generation`, fencing stale concurrent writers with `ConcurrencyConflictError`. Reusing a `submission_key` with an identical payload digest returns `duplicate_noop`; reusing it with a modified payload raises `IdempotencyConflictError`.
 
+### 3.7 Calibration Cutover Routing and Rollback Reproducibility
+The pipeline keeps a durable `belt_lot -> recipe_version` registry (`lot_versions`) captured in every snapshot. On submission, each reading is resolved against its lot's open-reel binding before any numerical work:
+- Readings whose bound version equals the active calibration flow through the normal slice → normalize → reduce → gradient → drift → snapshot path.
+- Readings bound to an older in-transit version are routed to `_evaluate_legacy_readings`, a throwaway normalizer/reducer/drift-fence stack at the historical version. It never mutates active state and does not advance the ledger, so a late re-test cannot contaminate the new calibration. A stamp that contradicts the binding is reported (not silently re-bound) as `lot_version_conflicts`.
+- Nip-gap bounds (`nip_gap_min_mm`/`nip_gap_max_mm`) are enforced in `SliceFilterPolicy` with reason `nip_gap_out_of_range`, applying identically to active and legacy ingestion.
+
+Rollback reproducibility relies on the reducer's exact integer sufficient statistics persisted inside each snapshot: `restore_state` reconstructs the committed digest bit-for-bit without re-reduction, while the normalizer moments, optimizer (with pending purge), drift quarantine set, and lot registry are restored from the same snapshot. Raw canonical slices remain an in-memory-only cache for exact shard retraction and are cleared on rollback, keeping per-commit snapshot size and time linear in the batch.
+
+### 3.8 Bounded Trial Gate
+`trial_gate.CalibrationTrialGate` runs the incumbent and candidate calibrations over the identical raw stream and evaluates a fixed set of deterministic critical gates: nip-gap exclusion, open-reel-version routing of late re-tests, rollback/replay reproducibility, six-mode parity, candidate non-inferiority (peel delta and drift alert), critical-batch outlier fencing, and a `tracemalloc` time/memory budget. The verdict defaults to the safe `hold_incumbent_calibration` (`回落旧版`) whenever any critical gate fails, and only returns `ramp_new_calibration` (`放量新版`) when all critical gates pass; in-transit legacy lots never participate in the ramp decision.
+
 ## 4. Phase-2 Extension Hooks
 
 1. **Multi-Recipe Ledger Partitioning**: Extend `calender_versions` indexing with a `compound_family` partition key to manage concurrent recipe lines in one SQLite file.

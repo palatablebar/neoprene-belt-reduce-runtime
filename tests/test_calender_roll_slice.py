@@ -24,6 +24,7 @@ def _sample(
     is_splice: bool = False,
     is_padding: bool = False,
     version: int = 1,
+    nip: float = 1.45,
 ) -> CalenderReading:
     return CalenderReading(
         roller_line=line,
@@ -33,7 +34,7 @@ def _sample(
         sample_ts_ms=ts,
         cord_tension_n=tension,
         compound_mooney=48.0,
-        nip_gap_mm=1.45,
+        nip_gap_mm=nip,
         roll_temp_c=78.0,
         peel_force_n_mm=peel,
         roller_weight=weight,
@@ -123,6 +124,24 @@ class TestCalenderRollSlice(unittest.TestCase):
             self.svc.ingest_batch([_sample(seq=i) for i in range(5)]).accepted, 2
         )
         self.assertEqual([len(m) for m in micros], [2, 2, 1])
+
+    def test_nip_gap_bounds_reject_out_of_range_readings(self) -> None:
+        rows = [
+            _sample(seq=1, nip=1.45),
+            _sample(seq=2, nip=9.99),
+            _sample(seq=3, nip=0.1),
+            _sample(seq=4, nip=1.50),
+        ]
+        policy = SliceFilterPolicy(nip_gap_min_mm=0.5, nip_gap_max_mm=3.0)
+        res = self.svc.ingest_batch(rows, policy)
+        self.assertEqual([s.gauge_seq for s in res.accepted], [1, 4])
+        self.assertEqual(res.mask_counts.get("nip_gap_out_of_range"), 2)
+
+    def test_nip_gap_bounds_disabled_by_default(self) -> None:
+        # Without explicit bounds, any finite nip gap is admitted (back-compat).
+        res = self.svc.ingest_batch([_sample(seq=1, nip=12.0)], SliceFilterPolicy())
+        self.assertEqual(len(res.accepted), 1)
+        self.assertNotIn("nip_gap_out_of_range", res.mask_counts)
 
 
 if __name__ == "__main__":
